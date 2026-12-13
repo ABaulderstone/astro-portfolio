@@ -3,7 +3,7 @@ title: 'Breaking @Transactional on purpose: the Spring gotchas that bit me'
 description: A hands-on tour of the ways Spring's @Transactional silently fails - no transaction, self-invocation, checked exceptions, swallowed exceptions, objects created with new, side effects before commit and @Async - each shown with a failing test and the fix.
 pubDate: 2026-12-13
 tags: [Java, Spring Boot, Transactions, Testing]
-draft: true
+draft: false
 ---
 
 When I was learning Spring Boot, `@Transactional` was one of those magical annotations you throw on a method and stop thinking about. Put it on, everything inside is "all or nothing", job done. It was a while before I realised how many ways it can **silently fail**. There's no exception and no warning; your end to end and integration tests pass (unless you're very carefully checking edge cases) but something inside the transaction wasn't rolled back.
