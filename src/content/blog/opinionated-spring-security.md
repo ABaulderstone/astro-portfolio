@@ -6,11 +6,11 @@ tags: [Java, Spring Boot, Spring Security, React, Testing]
 draft: true
 ---
 
-Spring Security is one of those libraries that everyone uses and almost nobody enjoys configuring. It's incredibly powerful, but its defaults assume a server rendered app with sessions and login forms. The moment you put a React app in front of a REST API, you spend a lot of time turning things off, and then working out which of those things you actually needed.
+Spring Security really feels like a legacy hold over; its defaults assume a server rendered app with sessions and login forms, so you have to configure a lot to use it with an API. It's incredibly powerful but very daunting to figure out what you need to turn off, and how to configure things to work with an SPA.
 
-Most tutorials I've come across for "Spring Boot + React auth" land on the same recipe: `csrf.disable()`, put a JWT in `localStorage`, add an `Authorization` header to every request, done. It works, and it's easy to teach, but I think it's the wrong default. This post is how I'd do it instead, and why.
+Most tutorials I've come across for "Spring Boot + React auth" use the same shortcuts: `csrf.disable()`, put a JWT in `localStorage`, add an `Authorization` header to every request, done. It works, and it's easy to teach, but it's not robust enough for a real application. It ends up doing a disservice to the people trying to learn; I've had a couple people I mentor absolutely eviscerated in interviews for choices they copied from a online tutorial.
 
-It's opinionated. You might disagree with some of it, and that's fine - but every choice here is pinned down by a test, so at least you'll know exactly what each piece is supposed to do.
+This post is where I've landed after **several** attempts at getting Spring security right. It's opinionated. You might disagree with some of it, and that's fine - but every choice here is pinned down by a test, so at least you'll know exactly what each piece is supposed to do.
 
 ## The project
 
@@ -20,13 +20,13 @@ All of the code comes from a project I've been building for a local deli:
 
 It has three parts: a Spring Boot API, a React CRM where staff manage the catalogue, and an Astro storefront. The CRM lives on `crm.*` and the API on `api.*`, so they're different origins. That detail ends up mattering a lot.
 
-I'm not going to go through every line - check out the repo for the full code, and feel free to drop me a line if something doesn't make sense.
+I'm not going to go through every line - check out the repo for the full code. Want to know more about anything? Shoot me a message.
 
 ## My opinions, up front
 
 1. **Tokens live in `HttpOnly` cookies**, not `localStorage`. JavaScript can't read them, so an XSS bug can't walk off with a session.
 2. **Going stateless doesn't mean you can turn CSRF off.** If the browser sends your credentials automatically (and cookies do), you need CSRF protection.
-3. **Access tokens are short and stateless. Refresh tokens are long and very much stateful.** "Stateless" is a spectrum, and the refresh token is where you want state.
+3. **Access tokens are short and stateless. Refresh tokens are long and stateful.** The refresh token is where you want state.
 4. **Deny by default.** A new endpoint should be locked until you open it, not the other way around.
 5. **Test security over real HTTP**, against a running server, with real cookies.
 6. **The frontend handles all of this in one place.** No component should ever know what a CSRF token is.
@@ -96,7 +96,7 @@ public RequestBuilder withJwtForRole(String role) {
 }
 ```
 
-So a test reads like `spec().withJwt(admin).withCsrf().build().post(...)`. It's a little slower than mocking the security context, but `@WithMockUser` skips the exact parts I want to test: the JWT filter, the cookies, the CSRF check and the error handlers. Personally I'd rather have slower tests that would actually catch me breaking auth.
+So a test reads like `spec().withJwt(admin).withCsrf().build().post(...)`. It's a little slower than mocking the security context, but `@WithMockUser` skips the exact parts I want to test: the JWT filter, the cookies, the CSRF check and the error handlers. I don't test everything with Rest Assured but I want to ensure that I test a couple of workflows in any domain with it so that if I break auth I know fast.
 
 ## Deny by default
 
@@ -149,11 +149,11 @@ static RoleHierarchy roleHierarchy() {
 }
 ```
 
-Finer rules go on the endpoints as `@PreAuthorize` annotations, and I wrap those in my own annotations (`@CanManageCatalog`, `@CanManageUsers`) so the rule lives in one place instead of a string copied onto thirty methods.
+Finer rules go on the endpoints as `@PreAuthorize` annotations, and I wrap those in my own annotations (`@CanManageCatalog`, `@CanManageUsers`) so the rule lives in one place instead of a magic string (something I've always disliked about @PreAuthorize)
 
 ## Errors happen before your controller advice
 
-This one catches a lot of people. Spring Security runs as a chain of servlet **filters**, before the request ever reaches a controller. So your lovely `@RestControllerAdvice` never sees an authentication failure. Instead you get Spring's default error response, which looks nothing like the rest of your API.
+This one catches a lot of people. Spring Security runs as a chain of servlet **filters**, before the request ever reaches a controller. So your`@RestControllerAdvice` never sees an authentication failure. Instead you get Spring's default error response, which looks nothing like the rest of your API.
 
 The fix is to give the filter chain its own `AuthenticationEntryPoint` (for 401s) and `AccessDeniedHandler` (for 403s) that write the same RFC 9457 problem details as everything else. And there's a detail in the access denied handler that the whole frontend ends up relying on:
 
@@ -331,9 +331,12 @@ The grace window only makes sense for tokens that were **rotated**. A token from
 
 ```sql
 ALTER TABLE refresh_tokens ADD revoked_reason NVARCHAR(20) NULL
-    CONSTRAINT ck_refresh_tokens_revoked_reason
-        CHECK (revoked_reason IN ('ROTATED', 'LOGOUT', 'PASSWORD_RESET', 'REUSE'));
+ALTER TABLE refresh_tokens ADD CONSTRAINT ck_refresh_tokens_revoked_reason
+    CHECK (revoked_reason IN ('ROTATED', 'LOGOUT', 'PASSWORD_RESET', 'REUSE', 'DEACTIVATED',
+        'PASSWORD_CHANGED', 'SIGNED_OUT_ELSEWHERE'));
 ```
+
+and expanded in another
 
 A parameterised test covers every "deliberately ended" reason in one go:
 
@@ -655,21 +658,36 @@ So far that's a lot of moving parts, and almost all of them push work onto the f
 If that logic leaks into components or hooks, you end up with refresh code copy pasted across the app, and every new feature is a new chance to get it wrong. So all of it lives in one place: `createApiClient`. Here's what a feature's API file looks like:
 
 ```ts
-export const getCategories = () => api.get<CategoryResponse[]>("/categories");
+export const getCategories = () => api.get<CategoryResponse[]>('/categories');
 
-export const createCategory = (request: CreateCategoryRequest): Promise<Category> =>
-  api.post<CategoryResponse>("/categories", request);
+export const createCategory = (
+  request: CreateCategoryRequest,
+): Promise<Category> => api.post<CategoryResponse>('/categories', request);
 
-export const deleteCategory = (id: string) => api.delete<void>(`/categories/${id}`);
+export const deleteCategory = (id: string) =>
+  api.delete<void>(`/categories/${id}`);
 ```
 
 That's it. No tokens, no retries, no idea that auth exists. That's the goal.
 
-### Built for testing
+### The whole client
 
-Before the logic, look at the options it takes:
+Here's all of it, minus the imports and the small `localStorage` wrapper behind `RefreshMarker`. The rest of this section goes through it one piece at a time, test by test.
 
 ```ts
+export const CSRF_COOKIE = 'XSRF-TOKEN';
+export const CSRF_HEADER = 'X-XSRF-TOKEN';
+const REFRESH_LOCK = 'deli-auth-refresh';
+const UNSAFE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+type Method = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+
+/** When this browser last renewed the session. Shared across tabs via localStorage. */
+export interface RefreshMarker {
+  get(): number;
+  set(timestamp: number): void;
+}
+
 export interface ApiClientOptions {
   baseUrl: string;
   fetch?: typeof fetch;
@@ -679,20 +697,145 @@ export interface ApiClientOptions {
   refreshMarker?: RefreshMarker;
   now?: () => number;
 }
+
+export interface ApiClient {
+  get<T>(path: string): Promise<T>;
+  post<T>(path: string, body?: unknown): Promise<T>;
+  put<T>(path: string, body?: unknown): Promise<T>;
+  patch<T>(path: string, body?: unknown): Promise<T>;
+  delete<T>(path: string): Promise<T>;
+}
+
+export function createApiClient(options: ApiClientOptions): ApiClient {
+  const { baseUrl } = options;
+  const doFetch: typeof fetch =
+    options.fetch ?? ((input, init) => fetch(input, init));
+  const read = options.readCookie ?? readCookie;
+  const lock = options.withLock ?? withLock;
+  const emit = options.emitAuthEvent ?? emitAuthEvent;
+  const marker = options.refreshMarker ?? localStorageMarker();
+  const now = options.now ?? Date.now;
+
+  let csrfInFlight: Promise<void> | null = null;
+  let renewalInFlight: Promise<void> | null = null;
+
+  const send = async (
+    method: Method,
+    path: string,
+    body?: unknown,
+  ): Promise<Response> => {
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    if (UNSAFE_METHODS.has(method)) {
+      const token = read(CSRF_COOKIE);
+      if (token) headers[CSRF_HEADER] = token;
+    }
+    try {
+      return await doFetch(baseUrl + path, {
+        method,
+        headers,
+        credentials: 'include',
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+    } catch (error) {
+      throw ApiError.network(error);
+    }
+  };
+
+  const fetchCsrfToken = (): Promise<void> => {
+    csrfInFlight ??= (async () => {
+      const response = await send('GET', '/auth/csrf');
+      if (!response.ok) throw await toApiError(response);
+    })().finally(() => {
+      csrfInFlight = null;
+    });
+    return csrfInFlight;
+  };
+
+  const renewSession = (requestSentAt: number): Promise<void> => {
+    renewalInFlight ??= lock(REFRESH_LOCK, async () => {
+      // someone renewed after this request went out: the retry will carry the new cookie
+      if (marker.get() > requestSentAt) return;
+
+      const response = await send('POST', '/auth/refresh');
+      if (response.ok) {
+        marker.set(now());
+        return;
+      }
+      if (response.status >= 500) throw await toApiError(response);
+      // 400 (no refresh cookie) or 401 (expired, revoked, reused): the session is over
+      emit('session-ended');
+      throw new SessionExpiredError();
+    }).finally(() => {
+      renewalInFlight = null;
+    });
+    return renewalInFlight;
+  };
+
+  const parseBody = async <T>(response: Response): Promise<T> => {
+    if (response.status === 204) return undefined as T;
+    const text = await response.text();
+    return (text ? JSON.parse(text) : undefined) as T;
+  };
+
+  const request = async <T>(
+    method: Method,
+    path: string,
+    body?: unknown,
+  ): Promise<T> => {
+    const unsafe = UNSAFE_METHODS.has(method);
+    if (unsafe && !read(CSRF_COOKIE)) await fetchCsrfToken();
+
+    let sentAt = now();
+    let response = await send(method, path, body);
+
+    if (response.status === 403 && unsafe) {
+      const error = await toApiError(response);
+      if (error.type !== 'csrf-token-invalid') throw error; // a real denial: never retry
+      await fetchCsrfToken();
+      sentAt = now();
+      response = await send(method, path, body);
+    }
+
+    if (response.status === 401 && !path.startsWith('/auth/')) {
+      await renewSession(sentAt);
+      response = await send(method, path, body);
+    }
+
+    if (!response.ok) throw await toApiError(response);
+    return parseBody<T>(response);
+  };
+
+  return {
+    get: (path) => request('GET', path),
+    post: (path, body) => request('POST', path, body),
+    put: (path, body) => request('PUT', path, body),
+    patch: (path, body) => request('PATCH', path, body),
+    delete: (path) => request('DELETE', path),
+  };
+}
+
+export const api = createApiClient({
+  baseUrl: import.meta.env.VITE_API_URL ?? '',
+});
 ```
 
-Everything that touches the outside world (the network, cookies, cross-tab locks, `localStorage`, even the clock) can be swapped out. The app uses the real ones; the tests pass in fakes. It's the same dependency injection idea Spring is built on, just with function arguments instead of annotations.
+`request` is the whole story in under thirty lines: make sure there's a CSRF token, send, fix a stale token once, fix an expired session once, and give up with an `ApiError` if it still fails.
+
+### Built for testing
+
+Look at the top of `createApiClient`. Everything that touches the outside world (the network, cookies, cross-tab locks, `localStorage`, even the clock) comes in through `ApiClientOptions`, and falls back to the real thing when it isn't passed. The app uses the defaults (`api` at the bottom only passes `baseUrl`); the tests pass in fakes. It's the same dependency injection idea Spring is built on, just with function arguments instead of annotations.
 
 The test file has a small fake server that queues responses per route and records every call:
 
 ```ts
 beforeEach(() => {
   server = fakeServer();
-  cookies = { "XSRF-TOKEN": "token-1" };
+  cookies = { 'XSRF-TOKEN': 'token-1' };
   clock = 1_000;
   emitAuthEvent = vi.fn();
   api = createApiClient({
-    baseUrl: "http://api.test",
+    baseUrl: 'http://api.test',
     fetch: server.fetch,
     readCookie: (name) => cookies[name],
     withLock: withTabLock,
@@ -710,16 +853,16 @@ beforeEach(() => {
 Writes send whatever is in the cookie **right now**. Never cache it - the backend or another tab can change it at any time:
 
 ```ts
-it("reads the CSRF cookie fresh for every write", async () => {
-  server.on("DELETE /categories/1", empty(204));
+it('reads the CSRF cookie fresh for every write', async () => {
+  server.on('DELETE /categories/1', empty(204));
 
-  await api.delete("/categories/1");
-  cookies["XSRF-TOKEN"] = "token-2";
-  await api.delete("/categories/1");
+  await api.delete('/categories/1');
+  cookies['XSRF-TOKEN'] = 'token-2';
+  await api.delete('/categories/1');
 
-  expect(server.calls.map((call) => call.headers["X-XSRF-TOKEN"])).toEqual([
-    "token-1",
-    "token-2",
+  expect(server.calls.map((call) => call.headers['X-XSRF-TOKEN'])).toEqual([
+    'token-1',
+    'token-2',
   ]);
 });
 ```
@@ -727,47 +870,55 @@ it("reads the CSRF cookie fresh for every write", async () => {
 With no cookie yet, the client fetches one first - and three writes at once share a single fetch:
 
 ```ts
-it("shares one token fetch between concurrent writes", async () => {
-  delete cookies["XSRF-TOKEN"];
+it('shares one token fetch between concurrent writes', async () => {
+  delete cookies['XSRF-TOKEN'];
   server
-    .on("GET /auth/csrf", () => {
-      cookies["XSRF-TOKEN"] = "fresh";
+    .on('GET /auth/csrf', () => {
+      cookies['XSRF-TOKEN'] = 'fresh';
       return new Response(null, { status: 204 });
     })
-    .on("POST /a", empty(204));
+    .on('POST /a', empty(204));
 
-  await Promise.all([api.post("/a"), api.post("/a"), api.post("/a")]);
+  await Promise.all([api.post('/a'), api.post('/a'), api.post('/a')]);
 
-  expect(server.count("GET /auth/csrf")).toBe(1);
+  expect(server.count('GET /auth/csrf')).toBe(1);
 });
 ```
 
 And this is where the separate problem type from earlier pays off. A `csrf-token-invalid` is retried once with a fresh token; an `access-denied` is never retried:
 
 ```ts
-it("on 403 csrf-token-invalid, fetches a new token and retries once", async () => {
+it('on 403 csrf-token-invalid, fetches a new token and retries once', async () => {
   server
-    .on("POST /categories", problem(403, "csrf-token-invalid"), json(201, { ok: true }))
-    .on("GET /auth/csrf", () => {
-      cookies["XSRF-TOKEN"] = "token-2";
+    .on(
+      'POST /categories',
+      problem(403, 'csrf-token-invalid'),
+      json(201, { ok: true }),
+    )
+    .on('GET /auth/csrf', () => {
+      cookies['XSRF-TOKEN'] = 'token-2';
       return new Response(null, { status: 204 });
     });
 
-  await expect(api.post("/categories", { name: "Cheese" })).resolves.toEqual({ ok: true });
+  await expect(api.post('/categories', { name: 'Cheese' })).resolves.toEqual({
+    ok: true,
+  });
 
   expect(server.calls.map((call) => call.key)).toEqual([
-    "POST /categories",
-    "GET /auth/csrf",
-    "POST /categories",
+    'POST /categories',
+    'GET /auth/csrf',
+    'POST /categories',
   ]);
-  expect(server.calls[2].headers["X-XSRF-TOKEN"]).toBe("token-2");
+  expect(server.calls[2].headers['X-XSRF-TOKEN']).toBe('token-2');
 });
 
-it("never retries a real permission denial", async () => {
-  server.on("POST /categories", problem(403, "access-denied"));
+it('never retries a real permission denial', async () => {
+  server.on('POST /categories', problem(403, 'access-denied'));
 
-  await expect(api.post("/categories")).rejects.toMatchObject({ type: "access-denied" });
-  expect(server.calls.map((call) => call.key)).toEqual(["POST /categories"]);
+  await expect(api.post('/categories')).rejects.toMatchObject({
+    type: 'access-denied',
+  });
+  expect(server.calls.map((call) => call.key)).toEqual(['POST /categories']);
 });
 ```
 
@@ -778,17 +929,21 @@ You might be nervous about retrying a `POST`. It's safe here because both a 401 
 The basic case: a 401 means refresh, then retry.
 
 ```ts
-it("on 401, refreshes the session and retries", async () => {
+it('on 401, refreshes the session and retries', async () => {
   server
-    .on("GET /categories", problem(401, "authentication-required"), json(200, []))
-    .on("POST /auth/refresh", empty(200));
+    .on(
+      'GET /categories',
+      problem(401, 'authentication-required'),
+      json(200, []),
+    )
+    .on('POST /auth/refresh', empty(200));
 
-  await expect(api.get("/categories")).resolves.toEqual([]);
+  await expect(api.get('/categories')).resolves.toEqual([]);
 
   expect(server.calls.map((call) => call.key)).toEqual([
-    "GET /categories",
-    "POST /auth/refresh",
-    "GET /categories",
+    'GET /categories',
+    'POST /auth/refresh',
+    'GET /categories',
   ]);
 });
 ```
@@ -796,24 +951,28 @@ it("on 401, refreshes the session and retries", async () => {
 When a page loads the dashboard, it fires off several requests at once. After a coffee break they'll all 401 together, and we want **one** refresh, not five:
 
 ```ts
-it("refreshes once for several requests that 401 together", async () => {
+it('refreshes once for several requests that 401 together', async () => {
   let released = false;
   server
-    .on("GET /categories", () =>
-      released ? json(200, [])() : problem(401, "authentication-required")(),
+    .on('GET /categories', () =>
+      released ? json(200, [])() : problem(401, 'authentication-required')(),
     )
-    .on("POST /auth/refresh", () => {
+    .on('POST /auth/refresh', () => {
       released = true;
       return new Response(null, { status: 200 });
     });
 
-  await Promise.all([api.get("/categories"), api.get("/categories"), api.get("/categories")]);
+  await Promise.all([
+    api.get('/categories'),
+    api.get('/categories'),
+    api.get('/categories'),
+  ]);
 
-  expect(server.count("POST /auth/refresh")).toBe(1);
+  expect(server.count('POST /auth/refresh')).toBe(1);
 });
 ```
 
-Within a tab, that's a shared promise: the first 401 starts the refresh and everyone else awaits it. Across tabs it needs a bit more, because tabs don't share memory - but they **do** share cookies. Here's the core of it:
+Within a tab, that's a shared promise: the first 401 starts the refresh and everyone else awaits it. Across tabs it needs a bit more, because tabs don't share memory - but they **do** share cookies. Here's `renewSession` from the client again:
 
 ```ts
 const renewSession = (requestSentAt: number): Promise<void> => {
@@ -821,14 +980,14 @@ const renewSession = (requestSentAt: number): Promise<void> => {
     // someone renewed after this request went out: the retry will carry the new cookie
     if (marker.get() > requestSentAt) return;
 
-    const response = await send("POST", "/auth/refresh");
+    const response = await send('POST', '/auth/refresh');
     if (response.ok) {
       marker.set(now());
       return;
     }
     if (response.status >= 500) throw await toApiError(response);
     // 400 (no refresh cookie) or 401 (expired, revoked, reused): the session is over
-    emit("session-ended");
+    emit('session-ended');
     throw new SessionExpiredError();
   }).finally(() => {
     renewalInFlight = null;
@@ -844,21 +1003,21 @@ const renewSession = (requestSentAt: number): Promise<void> => {
 That's what makes the backend's grace window a safety net rather than something we hit every day. Here's the test:
 
 ```ts
-it("skips the refresh if the session was renewed after the request was sent (e.g. by another tab)", async () => {
+it('skips the refresh if the session was renewed after the request was sent (e.g. by another tab)', async () => {
   server.on(
-    "GET /categories",
+    'GET /categories',
     () => {
       // another tab renews while this request is in flight
       marker.value = clock + 1;
-      return problem(401, "authentication-required")();
+      return problem(401, 'authentication-required')();
     },
     json(200, []),
   );
 
-  await expect(api.get("/categories")).resolves.toEqual([]);
+  await expect(api.get('/categories')).resolves.toEqual([]);
 
-  expect(server.count("POST /auth/refresh")).toBe(0);
-  expect(server.count("GET /categories")).toBe(2);
+  expect(server.count('POST /auth/refresh')).toBe(0);
+  expect(server.count('GET /categories')).toBe(2);
 });
 ```
 
@@ -869,28 +1028,31 @@ Injecting the clock is what makes this test possible. Without it you'd be fighti
 Finally, the client has to know when to give up. A rejected refresh means the session is over: it emits `session-ended` (which a `BroadcastChannel` passes to every open tab, so they all head to sign in) and throws a `SessionExpiredError`.
 
 ```ts
-it.each([400, 401])("when the refresh is rejected (%i), ends the session", async (status) => {
-  server
-    .on("GET /categories", problem(401, "authentication-required"))
-    .on("POST /auth/refresh", problem(status, "invalid-token"));
+it.each([400, 401])(
+  'when the refresh is rejected (%i), ends the session',
+  async (status) => {
+    server
+      .on('GET /categories', problem(401, 'authentication-required'))
+      .on('POST /auth/refresh', problem(status, 'invalid-token'));
 
-  const result = api.get("/categories");
+    const result = api.get('/categories');
 
-  await expect(result).rejects.toBeInstanceOf(SessionExpiredError);
-  expect(emitAuthEvent).toHaveBeenCalledExactlyOnceWith("session-ended");
-  expect(server.count("GET /categories")).toBe(1); // no pointless retry
-});
+    await expect(result).rejects.toBeInstanceOf(SessionExpiredError);
+    expect(emitAuthEvent).toHaveBeenCalledExactlyOnceWith('session-ended');
+    expect(server.count('GET /categories')).toBe(1); // no pointless retry
+  },
+);
 ```
 
 But a 503 from the refresh endpoint **isn't** the end of the session - the server's just having a bad day. Signing someone out because of a deploy would be a pretty annoying bug:
 
 ```ts
-it("treats a refresh server error as an error, not the end of the session", async () => {
+it('treats a refresh server error as an error, not the end of the session', async () => {
   server
-    .on("GET /categories", problem(401, "authentication-required"))
-    .on("POST /auth/refresh", problem(503, "http-error"));
+    .on('GET /categories', problem(401, 'authentication-required'))
+    .on('POST /auth/refresh', problem(503, 'http-error'));
 
-  await expect(api.get("/categories")).rejects.toMatchObject({ status: 503 });
+  await expect(api.get('/categories')).rejects.toMatchObject({ status: 503 });
   expect(emitAuthEvent).not.toHaveBeenCalled();
 });
 ```
@@ -900,21 +1062,21 @@ And two tests to make sure it can't get stuck. Each recovery happens **at most o
 ```ts
 it("doesn't loop if the retry is still 401", async () => {
   server
-    .on("GET /categories", problem(401, "authentication-required"))
-    .on("POST /auth/refresh", empty(200));
+    .on('GET /categories', problem(401, 'authentication-required'))
+    .on('POST /auth/refresh', empty(200));
 
-  await expect(api.get("/categories")).rejects.toMatchObject({ status: 401 });
-  expect(server.count("POST /auth/refresh")).toBe(1);
-  expect(server.count("GET /categories")).toBe(2);
+  await expect(api.get('/categories')).rejects.toMatchObject({ status: 401 });
+  expect(server.count('POST /auth/refresh')).toBe(1);
+  expect(server.count('GET /categories')).toBe(2);
 });
 
-it("never refreshes for /auth/* endpoints (e.g. wrong password on login)", async () => {
-  server.on("POST /auth/login", problem(401, "invalid-credentials"));
+it('never refreshes for /auth/* endpoints (e.g. wrong password on login)', async () => {
+  server.on('POST /auth/login', problem(401, 'invalid-credentials'));
 
-  await expect(api.post("/auth/login", {})).rejects.toMatchObject({
-    type: "invalid-credentials",
+  await expect(api.post('/auth/login', {})).rejects.toMatchObject({
+    type: 'invalid-credentials',
   });
-  expect(server.count("POST /auth/refresh")).toBe(0);
+  expect(server.count('POST /auth/refresh')).toBe(0);
 });
 ```
 
