@@ -1,9 +1,9 @@
 ---
 title: 'Spring Security for a SPA: an opinionated take'
 description: How I set up Spring Security for a React CRM - JWTs in HttpOnly cookies, rotating refresh tokens with reuse detection, stateless double submit CSRF, and one frontend API client that hides the retries and refreshes - built up test by test.
-pubDate: 2026-12-13
+pubDate: 2026-12-14
 tags: [Java, Spring Boot, Spring Security, React, Testing]
-draft: true
+draft: false
 ---
 
 Spring Security really feels like a legacy hold over; its defaults assume a server rendered app with sessions and login forms, so you have to configure a lot to use it with an API. It's incredibly powerful but very daunting to figure out what you need to turn off, and how to configure things to work with an SPA.
@@ -22,7 +22,7 @@ It has three parts: a Spring Boot API, a React CRM where staff manage the catalo
 
 I'm not going to go through every line - check out the repo for the full code. Want to know more about anything? Shoot me a message.
 
-## My opinions, up front
+## My opinions
 
 1. **Tokens live in `HttpOnly` cookies**, not `localStorage`. JavaScript can't read them, so an XSS bug can't walk off with a session.
 2. **Going stateless doesn't mean you can turn CSRF off.** If the browser sends your credentials automatically (and cookies do), you need CSRF protection.
@@ -33,7 +33,7 @@ I'm not going to go through every line - check out the repo for the full code. W
 
 ## The filter chain
 
-Here's the whole security configuration, trimmed down a little:
+Here's a slightly trimmed version of the filter chain:
 
 ```java
 @Bean
@@ -66,7 +66,7 @@ public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
 }
 ```
 
-If that looks like a wall of config, it is. That's my biggest gripe with Spring Security: the lambda DSL reads nicely once you know it, but nothing about it tells you **why** a line is there, or what breaks if you remove it. The CSRF block in particular is three lines that each fixed a real bug. We'll get to those.
+My biggest gripe with Spring Security: the lambda DSL reads nicely once you know it, but nothing about it tells you **why** a line is there, or what breaks if you remove it. The CSRF block in particular is three lines that each fixed a real bug.
 
 ## Testing over real HTTP
 
@@ -155,7 +155,7 @@ Finer rules go on the endpoints as `@PreAuthorize` annotations, and I wrap those
 
 This one catches a lot of people. Spring Security runs as a chain of servlet **filters**, before the request ever reaches a controller. So your`@RestControllerAdvice` never sees an authentication failure. Instead you get Spring's default error response, which looks nothing like the rest of your API.
 
-The fix is to give the filter chain its own `AuthenticationEntryPoint` (for 401s) and `AccessDeniedHandler` (for 403s) that write the same RFC 9457 problem details as everything else. And there's a detail in the access denied handler that the whole frontend ends up relying on:
+The fix is to give the filter chain its own `AuthenticationEntryPoint` (for 401s) and `AccessDeniedHandler` (for 403s) that write the same RFC 9457 problem details as everything else (I found out later you can can turn on problem details in application.properties but I like the control here) And there's a detail in the access denied handler that the whole frontend ends up relying on:
 
 ```java
 @Override
@@ -335,8 +335,6 @@ ALTER TABLE refresh_tokens ADD CONSTRAINT ck_refresh_tokens_revoked_reason
     CHECK (revoked_reason IN ('ROTATED', 'LOGOUT', 'PASSWORD_RESET', 'REUSE', 'DEACTIVATED',
         'PASSWORD_CHANGED', 'SIGNED_OUT_ELSEWHERE'));
 ```
-
-and expanded in another
 
 A parameterised test covers every "deliberately ended" reason in one go:
 
